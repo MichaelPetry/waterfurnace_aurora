@@ -9,6 +9,16 @@ require "optparse"
 require "yaml"
 require "aurora/core_ext/string"
 
+# --- local fork patch F ---
+# docker pipes give ruby a block-buffered $stdout (sync=false), and Logger
+# relies on IO sync — so log lines sit in the process buffer until it fills
+# or the process exits. An incident's timeout/reopen warnings would be
+# invisible to `docker logs` exactly when someone is watching. Force line
+# visibility; the bridge logs minimally at :info, so the syscall cost is
+# irrelevant.
+$stdout.sync = true
+$stderr.sync = true
+
 debug_modbus = false
 web_aid_tool = nil
 device_name = "WaterFurnace"

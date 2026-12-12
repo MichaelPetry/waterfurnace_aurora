@@ -86,6 +86,31 @@ a restart.
 builds the tree. Fault counters are monotonic, so a clean bus returns
 identical values; garbage does not.
 
+### Patch E — nil fault-count guard in the join loop
+
+**Symptom (found in E2E testing):** a short or garbage Modbus response
+yields `nil` entries in `@abc.faults` (the address/value zip pads with
+nil); stock code hits `fault_count.zero?` on nil → NoMethodError →
+`got garbage` → the bridge exits.
+
+**Fix:** warn and skip nil entries instead of crashing. Consistent with
+the existing "no property for it" garbage handling.
+
+### Patch F — force `$stdout`/`$stderr` sync
+
+**Symptom (found in E2E testing):** docker pipes give ruby a
+block-buffered `$stdout` (`sync=false`), and Logger relies on IO sync —
+log lines sit in the process buffer until it fills or the process exits.
+The stock production container (up 23 h, quiet) had written **nothing**
+to `docker logs` the whole time; timeout warnings only surfaced after a
+crash flushed the buffer. Incident warnings would be invisible exactly
+when someone is watching.
+
+**Fix:** `$stdout.sync = true; $stderr.sync = true` at the top of the
+exe. The bridge logs minimally at `:info`, so per-line writes are
+negligible. (Note: the 309 MB / 1.9 M-line stock log file on workhorse
+is from earlier runs; consider docker log rotation separately.)
+
 ## Deliberately not done
 
 - **Runtime dynamic property creation** — mqtt-homie has no property-removal
@@ -128,3 +153,36 @@ expected set, `origin.sw_version` = 1.7.1.
 **Rollback:** `docker compose build --no-cache` with the saved
 `Dockerfile.orig` and `up -d` — stock 1.7.0 image, watchdog continues to
 guard the bridge either way.
+
+## E2E test record (2026-12-11/12, workhorse)
+
+Full-stack test on workhorse: isolated `wf-e2e` docker network, dedicated
+`eclipse-mosquitto` broker (production `mqtt5` untouched), ruby:3.3 image
+with deps pinned to the exact production set, a standalone RTU-over-TCP
+unit simulator (`mock_server.rb`) prepopulated with 192 real registers
+captured from unit 2 via the bridge's `$modbus/getregs` interface, and the
+patched bridge against it.
+
+**Startup equivalence:** `$state ready`, zero warnings, and all **64 HA
+discovery configs byte-identical to production unit 2** (modulo
+`sw_version` 1.7.0→1.7.1). Init sequence observed on the wire: 2 agreeing
+stability passes (block + config pairs + faults), 2 agreeing fault reads
+before tree build, then 5 s cycles.
+
+**Timeout injection (patch A):** blackhole flag makes the mock drain
+requests but swallow responses (a faithful "unit stops responding" model —
+a SIGSTOP'd process instead lets requests pile up and, on resume, answers
+stale requests, shifting the response stream; an artifact the real unit
+cannot produce). Observed: timeout warnings at ~35 s intervals with
+consecutive counters 1→2→3, then `modbus slave reopened after repeated
+timeouts` and a fresh connection; counter reset; retries continued while
+the "unit" stayed dead; on recovery the bridge returned to `ready` with
+**no restart, no crash, discovery tree intact**.
+
+**Lesson recorded:** the first injection attempt (SIGSTOP) exposed stock
+behavior — garbage/short fault reads crash the join loop on nil
+(`fault_count.zero?`) → patch E. The stream-shift itself was a test
+artifact, but the nil crash was real stock code.
+
+**Patch F validation:** warnings appeared in `docker logs` within seconds
+of occurring (previously: never until process exit).

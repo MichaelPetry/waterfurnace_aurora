@@ -14,6 +14,27 @@ require "aurora/thermostat"
 
 module Aurora
   class ABCClient
+    # --- local fork patches (see FORK_NOTES.md) ---
+    # Modbus retry settings (were inline in #initialize; #reopen_modbus_slave
+    # reuses them).
+    READ_RETRY_TIMEOUT = 15
+    READ_RETRIES = 2
+
+    # Registers that determine unit capabilities. The predicate methods
+    # generated near the bottom of this file memoize their first read
+    # forever, so a garbage Modbus response at init time would permanently
+    # misreport capabilities (awl_communicating? etc.) and silently degrade
+    # the published tree with no recovery path.
+    CONFIG_REG_PAIRS = { thermostat: [800, 801], axb: [806, 807], iz2: [812, 813],
+                         aoc: [815, 816], moc: [818, 819], eev2: [824, 825],
+                         awl: [827, 828] }.freeze
+
+    # The full init-time read set that determines component classes and the
+    # fault-history tree (kept in sync with #initialize below).
+    INIT_BLOCK_READS = [2, 33, 88...110, 404, 412..413, 813, 1103, 1114].freeze
+    FAULT_REGISTERS = 601..699
+    INIT_STABILITY_PASSES = 4
+
     class << self
       def open_modbus_slave(uri, ignore_missing_registers: false)
         begin
@@ -167,10 +188,13 @@ module Aurora
     alias_method :safe_mode?, :safe_mode
 
     def initialize(uri)
+      @uri = uri
       @modbus_slave = self.class.open_modbus_slave(uri)
-      @modbus_slave.read_retry_timeout = 15
-      @modbus_slave.read_retries = 2
-      raw_registers = @modbus_slave.holding_registers[2, 33, 88...110, 404, 412..413, 813, 1103, 1114]
+      @modbus_slave.read_retry_timeout = READ_RETRY_TIMEOUT
+      @modbus_slave.read_retries = READ_RETRIES
+      init_data = stable_init_read
+      raw_registers = init_data[:block]
+      prime_config_predicates(init_data[:config])
       registers = Aurora.transform_registers(raw_registers.dup)
       @abc_version = registers[2]
       @program = registers[88]
@@ -210,7 +234,9 @@ module Aurora
       @humidistat = Humidistat.new(self,
                                    @abc_dipswitches[:accessory_relay] == :humidifier,
                                    axb? && @axb_dipswitches[:accessory_relay2] == :dehumidifier)
-      @humidistat = nil unless @humidistat.humidifier? || @humidistat.dehumidifier? || awl_communicating?
+      keep_humidistat = @humidistat.humidifier? || @humidistat.dehumidifier? || awl_communicating?
+      Aurora.logger&.warn("humidistat node suppressed at init: no humidifier/dehumidifier accessory and awl_communicating? false") unless keep_humidistat
+      @humidistat = nil unless keep_humidistat
       @faults = []
 
       @entering_air_register = awl_axb? ? 740 : 567
@@ -292,6 +318,70 @@ module Aurora
       @components.each do |component|
         component.refresh(registers)
       end
+    end
+
+    # Read the registers that determine capabilities, component classes, and
+    # fault history until two consecutive passes return identical data. A
+    # single garbage Modbus response at init time would otherwise permanently
+    # degrade the published tree: the capability predicates memoize their
+    # first read, and the MQTT tree is built only once. Garbage reads are
+    # non-deterministic; a clean bus is not. Returns the whole read set so
+    # the config values can prime the memoized predicates (#prime_config_predicates).
+    def stable_init_read
+      previous = nil
+      INIT_STABILITY_PASSES.times do |pass|
+        current = {
+          block: @modbus_slave.holding_registers[*INIT_BLOCK_READS],
+          config: @modbus_slave.read_multiple_holding_registers(*CONFIG_REG_PAIRS.values.flatten),
+          faults: @modbus_slave.read_multiple_holding_registers(FAULT_REGISTERS)
+        }
+        if previous == current
+          return current
+        elsif previous
+          Aurora.logger&.warn("init read stability: pass #{pass} disagrees with pass #{pass - 1}; re-reading")
+        end
+        previous = current
+        sleep(0.5)
+      end
+      Aurora.logger&.warn("init reads never stabilized after #{INIT_STABILITY_PASSES} passes; using last read")
+      previous
+    end
+
+    # Seed the memoized capability predicates (generated at the bottom of
+    # this file) with values that passed the double-read stability check,
+    # so a garbage first read can never be permanently memoized. The
+    # predicate methods then return these ivars without touching the bus.
+    def prime_config_predicates(config_values)
+      CONFIG_REG_PAIRS.each do |(component, (installed_register, version_register))|
+        instance_variable_set(:"@#{component}", config_values[installed_register] != 3)
+        instance_variable_set(:"@#{component}_version", config_values[version_register].to_f / 100)
+      end
+    end
+
+    # Resync a desynchronized serial connection after repeated ModBus
+    # timeouts: close the old fd and open a fresh one. Closing the last fd
+    # on a tty discards the kernel's line-discipline input buffer — rmodbus
+    # never flushes it (clean_input_buff falls back to File#flush, which is
+    # output-only), and a bad-CRC/truncated frame leaves read_pdu in an
+    # infinite sleep loop that only Timeout.timeout can break, so every
+    # subsequent read times out forever until the fd is recreated.
+    def reopen_modbus_slave
+      old_slave = @modbus_slave
+      old_io = old_slave.instance_variable_get(:@io)
+      begin
+        old_io.close unless old_io.nil? || old_io.closed?
+      rescue StandardError => e
+        Aurora.logger&.warn("error closing old modbus connection: #{e.class}: #{e.message}")
+      end
+      @modbus_slave = self.class.open_modbus_slave(@uri)
+      @modbus_slave.read_retry_timeout = READ_RETRY_TIMEOUT
+      @modbus_slave.read_retries = READ_RETRIES
+      # the fresh slave has a nil logger; carry over the one the bridge
+      # wired up at startup so --debug-modbus keeps working
+      if old_slave.respond_to?(:logger) && old_slave.logger && @modbus_slave.respond_to?(:logger=)
+        @modbus_slave.logger = old_slave.logger
+      end
+      Aurora.logger&.info("modbus slave reopened after repeated timeouts")
     end
 
     def cooling_airflow_adjustment=(value)

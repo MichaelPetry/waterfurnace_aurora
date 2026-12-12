@@ -1,0 +1,130 @@
+# Local fork notes — waterfurnace_aurora 1.7.1
+
+Fork of [ccutrer/waterfurnace_aurora](https://github.com/ccutrer/waterfurnace_aurora),
+based on tag **v1.7.0** (commit a5587ee — exactly what runs in production on
+workhorse), branch `local-1.7.1`. Version bumped to **1.7.1** so the patched
+bridge is identifiable via HA discovery `origin.sw_version` and `$homie`
+metadata.
+
+Nothing here is posted upstream; this is an internal experiment to see how
+well targeted fixes work before deciding whether to contribute anything.
+
+## Why: the failure modes
+
+Both units (ABC fw 4.03, FTDI USB serial) suffered repeated incidents where
+the bridge's published MQTT tree silently degraded or the bridge stopped
+responding, requiring container restarts. Full incident analysis lives in
+the home-ops repo: `ops/WF_BRIDGE_ANALYSIS.md`. Root causes, mapped to
+patches:
+
+### Patch A — serial resync after repeated Modbus timeouts
+
+**Symptom:** bridge logs `Timeout refreshing ABC; retrying...` forever;
+`$state` stays `lost`; only a restart helps.
+
+**Cause:** rmodbus's RTU client reads exact byte counts with no resync and
+never flushes the kernel's tty input buffer (`clean_input_buff` falls back
+to `File#flush`, which is output-only). One truncated/bad-CRC frame leaves
+`read_pdu` in an infinite `sleep(0.1)` loop that only `Timeout.timeout`
+(2 × 15 s + 5 s ≈ 35 s per failed query) can break. Every subsequent read
+times out forever because the stale bytes are still in the buffer.
+
+**Fix:** `ABCClient#reopen_modbus_slave` closes the old fd and opens a fresh
+one (closing the last owner of a tty discards its input buffer — the bridge
+is the sole port owner). The join loop counts consecutive `ModBusTimeout`s
+and reopens at 3 (`REOPEN_AFTER_CONSECUTIVE_TIMEOUTS`), resetting on success.
+Reopen failures (e.g. adapter gone) are logged and retried every cycle; the
+external watchdog escalates to a physical check. `ReadWriteProxy` has no
+caching, so all reads are automatically live against the new fd; the startup
+logger is carried over to the fresh slave.
+
+### Patch B — config-register validation + gate-suppression warnings
+
+**Symptom:** tree missing entities (outdoor temp, zone controls, humidistat)
+with no log explaining why.
+
+**Cause:** the capability predicates (`thermostat?`, `axb?`, `iz2?`, `awl?`,
+…) are generated with `class_eval` and **memoize their first Modbus read
+forever** (the `instance_variable_defined?` trap). A garbage response at init
+time permanently misreports capabilities, and `publish_basic_attributes`
+runs exactly once — the tree is built from whatever the first read said.
+
+**Fix:** `ABCClient#stable_init_read` reads the init block, the seven config
+register pairs (800/801, 806/807, 812/813, 815/816, 818/819, 824/825,
+827/828), and the fault registers until **two consecutive passes agree**
+(max 4 passes, 0.5 s apart; warns and proceeds with the last read if the
+bus never stabilizes). `prime_config_predicates` then seeds the memoized
+ivars with the validated values, so the predicates never re-read the bus.
+Additionally, every gate suppression in `publish_basic_attributes`
+(entering-air, outdoor, air-coil, humidistat relative-humidity, zone
+controls) and the humidistat node suppression in `ABCClient#initialize` now
+logs a warning stating which condition failed.
+
+### Patch C — init retry with backoff
+
+**Symptom:** bridge dies at boot when the serial adapter or control board
+isn't ready yet (USB re-enumeration, board boot); recovery depends entirely
+on container restarts.
+
+**Fix:** `Aurora::ABCClient.new` is retried 5 times with 2/4/6/8 s backoff
+before the process gives up (same terminal behavior as stock, just slower
+and self-healing). Reported via `warn` because the logger is normally
+wired from the client itself.
+
+### Patch D — fault-history read stability at init
+
+**Symptom:** phantom fault entities (E-props for unallocated fault slots)
+in the MQTT tree; real units show exactly 22 allocated slots in regs
+601..699 (all zero), garbage reads show ~66.
+
+**Cause:** same one-shot tree build as patch B — and mqtt-homie has **no
+runtime property removal**, so phantom entities can't be cleaned up without
+a restart.
+
+**Fix:** `MQTTBridge#initialize` requires two consecutive identical
+`@abc.faults` reads (max 3 attempts, warns) before `publish_basic_attributes`
+builds the tree. Fault counters are monotonic, so a clean bus returns
+identical values; garbage does not.
+
+## Deliberately not done
+
+- **Runtime dynamic property creation** — mqtt-homie has no property-removal
+  support; init-time stability checks (B, D) plus the watchdog cover every
+  observed failure.
+- **Upstream issue / PR** — not posted, per decision on 2026-12-11. The
+  draft lives in the home-ops repo (`ops/ISSUE-waterfurnace_aurora.md`).
+
+## Known limitations
+
+- `--web-aid-tool` mode caches `abc.modbus_slave` at startup; after a patch-A
+  reopen the web tool would hold the closed slave. Not used in production
+  (the docker CMD runs the plain bridge).
+- If the bus is dead for the entire init window, patch D proceeds with an
+  empty fault list after warning: the tree gets no `e*` properties and the
+  join loop logs `Got N faults at index i; no property for it` until restart.
+  Same tradeoff as stock (which would build a garbage tree instead), but
+  noted.
+
+## Build & deploy
+
+Built with docker `ruby:3.3` (production image ruby):
+
+```sh
+docker run --rm -v "$PWD":/src -w /src ruby:3.3 \
+  sh -c 'gem build waterfurnace_aurora.gemspec'
+```
+
+Deploy (per unit, unit 2 first): copy the `.gem` into
+`/data/docker-data/waterfurnace_aurora_N/` on workhorse, change the
+Dockerfile's `gem install waterfurnace_aurora` to
+`COPY waterfurnace_aurora-1.7.1.gem .` + `gem install ./waterfurnace_aurora-1.7.1.gem`
+(keep the original Dockerfile as `Dockerfile.orig` for rollback), then
+`docker compose build --no-cache && docker compose up -d`. Verify:
+`gem list` dep parity with the other unit's running container (rmodbus
+2.1.3, homie-mqtt ≥1.8.2, mqtt-homie-homeassistant 1.2.2, ccutrer-serialport
+1.2.0, mqtt-ccutrer 1.1.2), `$state ready`, full tree, discovery configs =
+expected set, `origin.sw_version` = 1.7.1.
+
+**Rollback:** `docker compose build --no-cache` with the saved
+`Dockerfile.orig` and `up -d` — stock 1.7.0 image, watchdog continues to
+guard the bridge either way.

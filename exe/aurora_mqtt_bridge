@@ -41,11 +41,32 @@ end
 
 mqtt_uri = ARGV[1]
 
-abc = Aurora::ABCClient.new(ARGV[0])
+# --- local fork patch C ---
+# at startup the serial adapter or the control board may not be ready yet
+# (USB re-enumeration, board still booting); the stock code dies on the
+# first failure. Retry with backoff before giving up. (The logger isn't
+# wired up yet — it comes from the client — so report with warn.)
+ABC_INIT_ATTEMPTS = 5
+abc = nil
+ABC_INIT_ATTEMPTS.times do |attempt|
+  begin
+    abc = Aurora::ABCClient.new(ARGV[0])
+    break
+  rescue StandardError => e
+    warn "Aurora::ABCClient.new failed (attempt #{attempt + 1}/#{ABC_INIT_ATTEMPTS}): #{e.class}: #{e.message}"
+    raise if attempt == ABC_INIT_ATTEMPTS - 1
+
+    sleep(2 * (attempt + 1))
+  end
+end
 Aurora.logger = abc.modbus_slave.logger = Logger.new($stdout)
 Aurora.logger.level = debug_modbus ? :debug : :info
 
 class MQTTBridge
+  # consecutive ModBus timeouts after which the serial connection is torn
+  # down and reopened (ABCClient#reopen_modbus_slave); local fork patch A
+  REOPEN_AFTER_CONSECUTIVE_TIMEOUTS = 3
+
   attr_reader :mutex
 
   def initialize(abc, homie)
@@ -97,11 +118,34 @@ class MQTTBridge
       Aurora.logger.warn("failed processing message: #{e}\n#{e.backtrace.join("\n")}")
     end
 
-    @abc.refresh
+    # --- local fork patch D ---
+    # the MQTT tree (including fault-history properties) is built exactly
+    # once, and mqtt-homie has no runtime property removal — a garbage fault
+    # read at startup would permanently pollute the tree with phantom fault
+    # entities. Garbage reads are non-deterministic; a clean bus is not:
+    # require two consecutive identical fault reads before building.
+    faults_seen = nil
+    3.times do
+      begin
+        @abc.refresh
+      rescue ModBus::Errors::ModBusTimeout
+        Aurora.logger.warn("Timeout during init fault stabilization; retrying...")
+        next
+      end
+      if faults_seen.nil?
+        faults_seen = @abc.faults
+        next
+      end
+      break if faults_seen == @abc.faults
+
+      Aurora.logger.warn("Init fault read disagrees with previous pass; re-reading")
+      faults_seen = @abc.faults
+    end
     publish_basic_attributes
   end
 
   def join
+    @consecutive_timeouts = 0
     loop do
       begin
         @mutex.synchronize do
@@ -109,9 +153,28 @@ class MQTTBridge
             begin
               @abc.refresh
               @homie.state = :ready unless @homie.state == :ready
+              @consecutive_timeouts = 0
             rescue ModBus::Errors::ModBusTimeout
               @homie.state = :lost
-              Aurora.logger.warn("Timeout refreshing ABC; retrying...")
+              @consecutive_timeouts += 1
+              Aurora.logger.warn("Timeout refreshing ABC; retrying... (consecutive timeouts: #{@consecutive_timeouts})")
+              # --- local fork patch A ---
+              # repeated timeouts usually mean the serial connection is
+              # desynchronized: a truncated or bad-CRC frame leaves rmodbus's
+              # read loop spinning until Timeout.timeout breaks it, and
+              # nothing ever flushes the kernel's input buffer, so every
+              # subsequent read times out forever. Recreate the fd — closing
+              # the last owner of a tty discards its input buffer. If the
+              # reopen itself fails (adapter gone), keep trying every cycle;
+              # the watchdog escalates to a physical check.
+              if @consecutive_timeouts >= REOPEN_AFTER_CONSECUTIVE_TIMEOUTS
+                begin
+                  @abc.reopen_modbus_slave
+                  @consecutive_timeouts = 0
+                rescue StandardError => e
+                  Aurora.logger.error("failed to reopen modbus connection: #{e.class}: #{e.message}")
+                end
+              end
               next
             end
 
@@ -207,6 +270,9 @@ class MQTTBridge
                       hass: { sensor: { device_class: :temperature,
                                         state_class: :measurement,
                                         entity_category: :diagnostic } })
+      else
+        # --- local fork patch B: make init-time gate suppressions visible ---
+        Aurora.logger.warn("entering-air-temperature not published: entering_air_temperature reads 0")
       end
       if @abc.performance_monitoring?
         node.property("entering-water-temperature",
@@ -256,6 +322,8 @@ class MQTTBridge
                       unit: "°F",
                       hass: { sensor: { device_class: :temperature,
                                         state_class: :measurement } })
+      else
+        Aurora.logger.warn("outdoor-temperature not published: awl_communicating?=#{@abc.awl_communicating?}, outdoor_temperature=#{@abc.outdoor_temperature}")
       end
 
       node.property("line-voltage-setting",
@@ -275,6 +343,8 @@ class MQTTBridge
                       hass: { sensor: { device_class: :temperature,
                                         state_class: :measurement,
                                         entity_category: :diagnostic } })
+      else
+        Aurora.logger.warn("air-coil-temperature not published: air_coil_temperature=#{@abc.air_coil_temperature} outside -999..999")
       end
       if @abc.energy_monitoring?
         node.property("line-voltage",
@@ -716,7 +786,10 @@ class MQTTBridge
                                  command_topic: "#{running.topic}/set")
           end
         end
-        next unless @abc.awl_communicating?
+        unless @abc.awl_communicating?
+          Aurora.logger.warn("humidistat relative-humidity not published: awl_communicating? false")
+          next
+        end
 
         node.property("relative-humidity",
                       "Relative Humidity",
@@ -767,7 +840,10 @@ class MQTTBridge
                       zone.current_mode,
                       format: %w[standby h1 h2 h3 c1 c2])
 
-        next unless @abc.awl_communicating?
+        unless @abc.awl_communicating?
+          Aurora.logger.warn("zone#{i + 1}: control properties not published: awl_communicating? false")
+          next
+        end
 
         allowed_modes = %w[off auto cool heat]
         allowed_modes << "eheat" if i.zero?

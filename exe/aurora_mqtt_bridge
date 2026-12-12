@@ -198,6 +198,15 @@ class MQTTBridge
 
             @faults["current"].value = @abc.current_fault
             @abc.faults.each_with_index do |fault_count, i|
+              # --- local fork patch E ---
+              # a short or garbage Modbus response yields nil entries (the
+              # address/value zip pads with nil); stock code crashes the
+              # bridge on them — warn and skip instead
+              if fault_count.nil?
+                Aurora.logger.warn("nil fault count at index #{i}; skipping (garbage or short response?)")
+                next
+              end
+
               next if fault_count == 0xffff
 
               unless @faults["e#{i + 1}"]

@@ -1,10 +1,12 @@
-# Local fork notes — waterfurnace_aurora 1.7.1
+# Local fork notes — waterfurnace_aurora 1.7.2
 
 Fork of [ccutrer/waterfurnace_aurora](https://github.com/ccutrer/waterfurnace_aurora),
-based on tag **v1.7.0** (commit a5587ee — exactly what runs in production on
-workhorse), branch `local-1.7.1`. Version bumped to **1.7.1** so the patched
-bridge is identifiable via HA discovery `origin.sw_version` and `$homie`
-metadata.
+based on tag **v1.7.0** (commit a5587ee — exactly what ran in production on
+workhorse). Branch `local-1.7.1` = patches A–F, version **1.7.1** (unit 2,
+deployed 2026-12-11). Branch `local-1.7.2` adds the refrigerant-pressure
+exposure (below), version **1.7.2**. The version is bumped every release so
+the patched bridge is identifiable via HA discovery `origin.sw_version` and
+`$homie` metadata.
 
 Nothing here is posted upstream; this is an internal experiment to see how
 well targeted fixes work before deciding whether to contribute anything.
@@ -111,6 +113,57 @@ exe. The bridge logs minimally at `:info`, so per-line writes are
 negligible. (Note: the 309 MB / 1.9 M-line stock log file on workhorse
 is from earlier runs; consider docker log rotation separately.)
 
+## 1.7.2 — refrigerant pressures (2026-12-30)
+
+**Finding that started it:** a tech's AID tool showed live refrigerant
+pressures, but the bridge published none — and the 2026-12-11 analysis had
+concluded the units have no pressure sensors at all
+(`homeassistant/ops/WF_BRIDGE_ANALYSIS.md`). That conclusion was wrong: it
+probed only registers 3322/3323, the *VS-drive* pressure block, which always
+reads 0.0 on these `ABCSTD` two-stage units (no VS drive). A read-only
+`$modbus` probe on 2026-12-30 found the ABC's own pressure registers live on
+both units:
+
+- **1115 Discharge Pressure / 1116 Suction Pressure** (psig × 10). Unit 1
+  running in heating: 283.2 / 101.1 psi; unit 2 idle: 156.1 / 154.6 psi
+  (equalized static, head ≈ suction — what real transducers read when off).
+  Unit 1's values are internally consistent with the rest of the refrigeration
+  block: 101.1 psig → R-410A saturation ≈ 37.5 °F = reg 1124; superheat
+  47.3 − 37.5 ≈ 9.6 °F = reg 1125. This is almost certainly what the AID tool
+  displays (the AID-capture register list in `doc/registers.md` includes
+  1113/1115/1116/1124/1125).
+- 901 Suction Pressure mirrors 1116 (AWL block); 903/908/1124/1125 also live.
+- **Not usable** (learned the hard way): 1119 "Loop Pressure" reads 5553.7 psi
+  on both units (gem docs: valid only < 1000 psi — no loop-pressure sensor
+  fitted); 201/203 are NAK'd ("illegal data address") by FW 4.03; 909 has no
+  decoder registered (prints raw garbage).
+
+**Why the gem missed them:** the decoders (names, ÷10, `%0.1f psi`) were always
+in `registers.rb` — but the bridge only *reads* pressures in
+`Compressor::VSDrive` (3322/3323). `GenericCompressor#registers_to_read`, the
+path these units take, contained no pressure registers at all.
+
+**Change (small, additive):**
+
+- `compressor.rb`: `GenericCompressor` reads `1115..1116` under the existing
+  `refrigeration_monitoring?` gate (register 412 — "Energy Monitor" kit,
+  fitted on both units) and exposes `discharge_pressure`/`suction_pressure`.
+  `VSDrive#refresh` calls `super` first, then overwrites both from its drive
+  registers (3322/3323), so VS-drive units are behaviorally unchanged.
+- `exe/aurora_mqtt_bridge`: the compressor node publishes
+  `discharge-pressure`/`suction-pressure` (psi, HA `device_class: pressure`,
+  diagnostic) when `refrigeration_monitoring?` and the compressor is *not* a
+  VSDrive (VSDrive units already publish the same ids from 3322/3323 — the
+  guard prevents duplicate property ids). Gate-suppression warning follows
+  patch B's pattern for non-VS units without the kit.
+- Version → 1.7.2.
+
+Register-read safety: the refresh "A"-function query gains one more
+(addr,len) pair in the same transaction as the already-proven 1109/1134/
+1154..1157 pairs from the same 1090..1165 block; the probe confirmed both
+units answer 1115/1116. Register 412 is inside the patch-B stability-verified
+init block, so a garbage read can't silently suppress the new properties.
+
 ## Deliberately not done
 
 - **Runtime dynamic property creation** — mqtt-homie has no property-removal
@@ -142,13 +195,15 @@ docker run --rm -v "$PWD":/src -w /src ruby:3.3 \
 Deploy (per unit, unit 2 first): copy the `.gem` into
 `/data/docker-data/waterfurnace_aurora_N/` on workhorse, change the
 Dockerfile's `gem install waterfurnace_aurora` to
-`COPY waterfurnace_aurora-1.7.1.gem .` + `gem install ./waterfurnace_aurora-1.7.1.gem`
-(keep the original Dockerfile as `Dockerfile.orig` for rollback), then
+`COPY waterfurnace_aurora-1.7.2.gem .` + `gem install ./waterfurnace_aurora-1.7.2.gem`
+(keep the previous Dockerfile for rollback: unit 2 `Dockerfile.1.7.1`, unit 1
+`Dockerfile.orig` = stock 1.7.0), then
 `docker compose build --no-cache && docker compose up -d`. Verify:
 `gem list` dep parity with the other unit's running container (rmodbus
 2.1.3, homie-mqtt ≥1.8.2, mqtt-homie-homeassistant 1.2.2, ccutrer-serialport
 1.2.0, mqtt-ccutrer 1.1.2), `$state ready`, full tree, discovery configs =
-expected set, `origin.sw_version` = 1.7.1.
+expected set (+2 pressure sensors per unit since 1.7.2),
+`origin.sw_version` = 1.7.2.
 
 **Rollback:** `docker compose build --no-cache` with the saved
 `Dockerfile.orig` and `up -d` — stock 1.7.0 image, watchdog continues to

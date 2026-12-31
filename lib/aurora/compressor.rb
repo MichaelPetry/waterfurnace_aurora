@@ -13,7 +13,12 @@ module Aurora
                   :heat_of_extraction,
                   :heat_of_rejection,
                   :discharge_pressure,
-                  :suction_pressure
+                  :suction_pressure,
+                  :suction_temperature,
+                  :saturated_evaporator_temperature,
+                  :superheat_temperature,
+                  :subcool_temperature,
+                  :eev_open_percentage
 
       def initialize(abc, stages)
         super(abc)
@@ -30,12 +35,16 @@ module Aurora
 
       def registers_to_read
         result = [19]
-        # 1115..1116 (discharge/suction pressure, psig × 10) come from the
-        # ABC's own refrigeration sensors — only populated when the monitor
-        # kit is fitted (register 412), hence the same gate as the rest of
-        # this block. Same 1090..1165 register block as 1109/1134, which the
-        # ABC already answers in the same combined read.
-        result.push(1109, 1115..1116, 1134, 1154..1157) if abc.refrigeration_monitoring?
+        # The ABC's own refrigeration sensors (psig/°F × 10) — only populated
+        # when the monitor kit is fitted (register 412), hence the same gate
+        # as the rest of this block. 908 (EEV position) lives in the 900
+        # block the ABC already answers alongside these on AWL-compliant
+        # units. Probe-verified 2026-12-30 on both ABCSTD units and internally
+        # consistent: superheat (1125) == 1113 − 1124 exactly; subcool heating
+        # (1135) ≈ 1109 − 1134.
+        if abc.refrigeration_monitoring?
+          result.push(908, 1109, 1113, 1115..1116, 1124..1125, 1134, 1135..1136, 1154..1157)
+        end
         result << (1146..1147) if abc.energy_monitoring?
         result
       end
@@ -56,10 +65,18 @@ module Aurora
           @saturated_condensor_discharge_temperature = registers[1134]
           @heat_of_extraction = registers[1154]
           @heat_of_rejection = registers[1156]
-          # VSDrive#refresh calls super first, then overwrites both from its
-          # drive-reported registers (3322/3323) — VS-drive units unchanged.
+          # VSDrive#refresh calls super first, then overwrites the pressures
+          # (and, for the names it shares, the temperatures below) from its
+          # drive-reported registers — VS-drive units keep their sources.
           @discharge_pressure = registers[1115]
           @suction_pressure = registers[1116]
+          @suction_temperature = registers[1113]
+          @saturated_evaporator_temperature = registers[1124]
+          @superheat_temperature = registers[1125]
+          # Subcooling is mode-dependent: 1136 while cooling (RV energized),
+          # 1135 while heating — the same selection VSDrive#refresh makes.
+          @subcool_temperature = outputs.include?(:rv) ? registers[1136] : registers[1135]
+          @eev_open_percentage = registers[908]
         end
 
         return unless abc.energy_monitoring?

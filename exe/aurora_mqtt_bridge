@@ -427,10 +427,10 @@ class MQTTBridge
                       @abc.compressor.heat_of_rejection,
                       unit: "Btuh",
                       hass: { sensor: { state_class: :measurement } })
-        # ABC-reported refrigerant pressures (registers 1115/1116, live on
-        # ABCSTD two-stage units with the monitor kit). VSDrive units publish
-        # drive-reported pressures (3322/3323) further below — skip here so
-        # the property ids aren't duplicated.
+        # ABC-reported refrigeration data (1113/1115/1116/1124/1125/1135-1136
+        # /908 — live on ABCSTD two-stage units with the monitor kit).
+        # VSDrive units publish drive-reported equivalents further below —
+        # skip here so the property ids aren't duplicated.
         unless @abc.compressor.is_a?(Aurora::Compressor::VSDrive)
           node.property("discharge-pressure",
                         "Discharge Pressure",
@@ -447,6 +447,46 @@ class MQTTBridge
                         unit: "psi",
                         hass: { sensor: { device_class: :pressure,
                                           state_class: :measurement,
+                                          entity_category: :diagnostic } })
+          node.property("suction-temperature",
+                        "Suction Temperature",
+                        :float,
+                        @abc.compressor.suction_temperature,
+                        unit: "°F",
+                        hass: { sensor: { device_class: :temperature,
+                                          state_class: :measurement,
+                                          entity_category: :diagnostic } })
+          node.property("saturated-evaporator-temperature",
+                        "Saturated Evaporator Temperature",
+                        :float,
+                        @abc.compressor.saturated_evaporator_temperature,
+                        unit: "°F",
+                        hass: { sensor: { device_class: :temperature,
+                                          state_class: :measurement,
+                                          entity_category: :diagnostic } })
+          node.property("superheat-temperature",
+                        "Superheat",
+                        :float,
+                        @abc.compressor.superheat_temperature,
+                        unit: "°F",
+                        hass: { sensor: { device_class: :temperature,
+                                          state_class: :measurement,
+                                          entity_category: :diagnostic } })
+          node.property("subcool-temperature",
+                        "Subcooling",
+                        :float,
+                        @abc.compressor.subcool_temperature,
+                        unit: "°F",
+                        hass: { sensor: { device_class: :temperature,
+                                          state_class: :measurement,
+                                          entity_category: :diagnostic } })
+          node.property("eev-open-percentage",
+                        "EEV Open Percentage",
+                        :integer,
+                        @abc.compressor.eev_open_percentage,
+                        unit: "%",
+                        format: 0..100,
+                        hass: { sensor: { state_class: :measurement,
                                           entity_category: :diagnostic } })
         end
       elsif !@abc.compressor.is_a?(Aurora::Compressor::VSDrive)

@@ -427,6 +427,31 @@ class MQTTBridge
                       @abc.compressor.heat_of_rejection,
                       unit: "Btuh",
                       hass: { sensor: { state_class: :measurement } })
+        # ABC-reported refrigerant pressures (registers 1115/1116, live on
+        # ABCSTD two-stage units with the monitor kit). VSDrive units publish
+        # drive-reported pressures (3322/3323) further below — skip here so
+        # the property ids aren't duplicated.
+        unless @abc.compressor.is_a?(Aurora::Compressor::VSDrive)
+          node.property("discharge-pressure",
+                        "Discharge Pressure",
+                        :float,
+                        @abc.compressor.discharge_pressure,
+                        unit: "psi",
+                        hass: { sensor: { device_class: :pressure,
+                                          state_class: :measurement,
+                                          entity_category: :diagnostic } })
+          node.property("suction-pressure",
+                        "Suction Pressure",
+                        :float,
+                        @abc.compressor.suction_pressure,
+                        unit: "psi",
+                        hass: { sensor: { device_class: :pressure,
+                                          state_class: :measurement,
+                                          entity_category: :diagnostic } })
+        end
+      elsif !@abc.compressor.is_a?(Aurora::Compressor::VSDrive)
+        # --- local fork patch B: make init-time gate suppressions visible ---
+        Aurora.logger.warn("compressor discharge/suction pressure not published: refrigeration_monitoring? false (register 412); ABC refrigeration sensors not fitted")
       end
       if @abc.energy_monitoring?
         node.property("watts",

@@ -11,7 +11,9 @@ module Aurora
                   :heating_liquid_line_temperature,
                   :saturated_condensor_discharge_temperature,
                   :heat_of_extraction,
-                  :heat_of_rejection
+                  :heat_of_rejection,
+                  :discharge_pressure,
+                  :suction_pressure
 
       def initialize(abc, stages)
         super(abc)
@@ -28,7 +30,12 @@ module Aurora
 
       def registers_to_read
         result = [19]
-        result.push(1109, 1134, 1154..1157) if abc.refrigeration_monitoring?
+        # 1115..1116 (discharge/suction pressure, psig × 10) come from the
+        # ABC's own refrigeration sensors — only populated when the monitor
+        # kit is fitted (register 412), hence the same gate as the rest of
+        # this block. Same 1090..1165 register block as 1109/1134, which the
+        # ABC already answers in the same combined read.
+        result.push(1109, 1115..1116, 1134, 1154..1157) if abc.refrigeration_monitoring?
         result << (1146..1147) if abc.energy_monitoring?
         result
       end
@@ -49,6 +56,10 @@ module Aurora
           @saturated_condensor_discharge_temperature = registers[1134]
           @heat_of_extraction = registers[1154]
           @heat_of_rejection = registers[1156]
+          # VSDrive#refresh calls super first, then overwrites both from its
+          # drive-reported registers (3322/3323) — VS-drive units unchanged.
+          @discharge_pressure = registers[1115]
+          @suction_pressure = registers[1116]
         end
 
         return unless abc.energy_monitoring?

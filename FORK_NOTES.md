@@ -164,6 +164,17 @@ Register-read safety: the refresh "A"-function query gains one more
 units answer 1115/1116. Register 412 is inside the patch-B stability-verified
 init block, so a garbage read can't silently suppress the new properties.
 
+**Deploy record (2026-12-30):** unit 2 ~22:13 EST, unit 1 ~22:22 EST (unit 1
+went stock 1.7.0 → 1.7.2 directly). Both verified: gem 1.7.2 in container,
+`$state ready`, clean logs, watchdog silent through both restarts. HA
+entities — unit 2: `sensor.basement_waterfurnace_compressor_{discharge,suction}_pressure`;
+unit 1: same with `_2` suffix (HA 2026.12 area-prefixes newly-created
+entity_ids; registration order inverted the usual suffix convention — see
+WF_BRIDGE_ANALYSIS.md §2026-12-30). Binding proven on running unit 1
+(heating: 284.6 / 101.1 psi). Orphan detector after deploy: 132 configs,
+0 orphans. Rollback: unit 2 `sudo cp Dockerfile.1.7.1 Dockerfile`, unit 1
+`sudo cp Dockerfile.orig Dockerfile`, rebuild.
+
 ## Deliberately not done
 
 - **Runtime dynamic property creation** — mqtt-homie has no property-removal

@@ -1,12 +1,13 @@
-# Local fork notes — waterfurnace_aurora 1.7.2
+# Local fork notes — waterfurnace_aurora 1.7.3
 
 Fork of [ccutrer/waterfurnace_aurora](https://github.com/ccutrer/waterfurnace_aurora),
 based on tag **v1.7.0** (commit a5587ee — exactly what ran in production on
 workhorse). Branch `local-1.7.1` = patches A–F, version **1.7.1** (unit 2,
-deployed 2026-12-11). Branch `local-1.7.2` adds the refrigerant-pressure
-exposure (below), version **1.7.2**. The version is bumped every release so
-the patched bridge is identifiable via HA discovery `origin.sw_version` and
-`$homie` metadata.
+deployed 2026-12-11). Branch `local-1.7.2` = refrigerant pressures
+(1115/1116), version **1.7.2** (both units, 2026-12-30). Branch
+`local-1.7.3` = the full ABC refrigeration set, version **1.7.3**. The
+version is bumped every release so the patched bridge is identifiable via HA
+discovery `origin.sw_version` and `$homie` metadata.
 
 Nothing here is posted upstream; this is an internal experiment to see how
 well targeted fixes work before deciding whether to contribute anything.
@@ -174,6 +175,56 @@ WF_BRIDGE_ANALYSIS.md §2026-12-30). Binding proven on running unit 1
 (heating: 284.6 / 101.1 psi). Orphan detector after deploy: 132 configs,
 0 orphans. Rollback: unit 2 `sudo cp Dockerfile.1.7.1 Dockerfile`, unit 1
 `sudo cp Dockerfile.orig Dockerfile`, rebuild.
+
+## 1.7.3 — full ABC refrigeration set (2026-12-30)
+
+**Ask:** "get all the other data that the AID tool displays." Probe-first,
+same discipline as 1.7.2 — read-only `$modbus` queries on both units, add
+only what's live and internally consistent.
+
+**Added** (all under the `refrigeration_monitoring?` gate, non-VSDrive only,
+in `GenericCompressor`):
+
+| Reg | Meaning | Probe evidence (unit 1 heating / unit 2 idle) |
+|---|---|---|
+| 1113 | Suction Temperature °F | 71.2 / 71.5 |
+| 1124 | Saturated Evaporator Temperature °F | 58.4 / 60.5 |
+| 1125 | Superheat °F | 12.8 / 11.0 — **== 1113 − 1124 exactly** both units |
+| 1135/1136 | Subcooling (heating/cooling) °F | 13.8 / 10.1 — ≈ 1109 − 1134; published mode-selected via the `:rv` output bit (same selection VSDrive#refresh makes) |
+| 908 | EEV Open % (900 block) | 50 / 50 |
+
+Property ids reuse the VSDrive names where semantics match
+(`suction-temperature`, `superheat-temperature`, `subcool-temperature`,
+`eev-open-percentage`) so HA entity naming is consistent across unit types;
+1124 gets its own accurate id (`saturated-evaporator-temperature`).
+`VSDrive#refresh` calls `super` then overwrites every shared name from its
+drive registers — VS-drive units behaviorally unchanged. The duplicate
+1135..1136 pair for VSDrive units (super + its own list) follows the
+existing duplicate-19 pattern in the refresh "A" query — zip last-wins,
+identical values, harmless.
+
+**Probed and deliberately NOT published** (so nobody re-litigates them):
+
+- 903 SuperHeat Temperature — near-duplicate of 1125 (10.2 vs 9.6 / 13.6 vs
+  13.8); skipped to avoid two superheat sensors.
+- 909 SubCooling (Cooling) — no decoder registered in the gem; prints raw
+  garbage (65494 once, 0 another time).
+- 1119 Loop Pressure — 5553.7 psi on both units (docs: valid < 1000 psi; no
+  loop-pressure sensor fitted).
+- 201/203 Discharge/Suction Pressure (legacy block) — NAK'd ("illegal data
+  address") by FW 4.03.
+- 280 EEV2 Ctl — NAK'd by FW 4.03 (this was the register that poisoned a
+  combined batch query; single-register probes isolate it).
+- 501/502 "Set Point"/"Ambient Temperature" — respond (70.0/70.0, 70.0/69.2
+  °F) but duplicate 745–747 (already published via zone) with unclear
+  semantics per the gem's own register comments.
+- 1126 Vapour Injector Open % — constant 50% on both units, identical to the
+  EEV reading; almost certainly a mirror/default, not an independent sensor.
+- 1105–1108 Amps (blower 0.3/0.7 A live; aux + compressor 0.0 A) — left out
+  of this release: compressor amps couldn't be verified (units cycled off;
+  not going to run the HVAC to check), and they'd touch three component
+  classes. Watts are already published for everything. Candidate for a
+  follow-up release if wanted.
 
 ## Deliberately not done
 

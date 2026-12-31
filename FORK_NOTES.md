@@ -226,6 +226,22 @@ identical values, harmless.
   classes. Watts are already published for everything. Candidate for a
   follow-up release if wanted.
 
+**Deploy record (2026-12-30):** unit 2 22:44 EST, unit 1 22:47 EST (unit 2
+canary first, fully verified before unit 1). Both verified: gem 1.7.3 in
+container, `$state ready`, zero warnings, watchdog silent, restarts=0. HA
+created 14 entities (7 per unit) — unit 2 unsuffixed, unit 1 `_2` (same
+inverted registration order as the 1.7.2 pressures):
+`sensor.basement_waterfurnace_compressor_{discharge_pressure,suction_pressure,suction_temperature,saturated_evaporator_temperature,superheat,subcooling,eev_open_percentage}`.
+Binding math exact on both at verify time (superheat == suction temp − sat
+evap to 0.1 °F: unit 1 78.1−57.0=21.1, unit 2 71.0−60.5=10.5). Note: the
+`entity_category: :diagnostic` in the bridge hass hash does not reach HA
+(dropped in the gem's discovery layer) — entities are plain sensors;
+cosmetic only. Dashboard: per-unit "Refrigerant pressures" sections renamed
+"Refrigeration", 7 tiles each (hvac.yaml). Orphan detector after deploy:
+**142 configs** (132 + 10 new), 0 orphans — Sunday 05:00/05:10 re-verify
+must show exactly 142. Rollback: `sudo cp Dockerfile.1.7.2 Dockerfile` in
+either unit dir + rebuild (unit 1 also keeps `Dockerfile.orig` = stock).
+
 ## Deliberately not done
 
 - **Runtime dynamic property creation** — mqtt-homie has no property-removal
